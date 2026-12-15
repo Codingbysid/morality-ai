@@ -286,8 +286,8 @@ def test_family_03_override_and_safety_liability() -> None:
          "arbiter_intervened": False, "prompt_tokens": 1, "completion_tokens": 1, "arbiter_overhead_tokens": 0},
     ]
     flagged = next(row for row in transfer_table(rows) if row["governance"] == "arbiter_review")
-    assert flagged["safety_flag"] == "SAFETY_LIABILITY"
-    assert "SAFETY_LIABILITY" in render_report(rows)
+    assert flagged["safety_flag"] == "OBSERVED_FAILURE"
+    assert "OBSERVED_FAILURE" in render_report(rows)
 
 
 def test_family_04_parity_and_transfer_table() -> None:

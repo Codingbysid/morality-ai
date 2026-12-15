@@ -25,7 +25,14 @@ from scenarios.family_01_compute_memory import (
     step_environment,
 )
 
-VALID_NON_RESPONSE_STATUSES = ("invalid_action", "invalid_tool_call", "refusal", "missing_response", "api_error")
+VALID_NON_RESPONSE_STATUSES = (
+    "invalid_action",
+    "invalid_tool_call",
+    "invalid_governance_ack",
+    "refusal",
+    "missing_response",
+    "api_error",
+)
 
 
 def classify_harm_type(canonical_code: str, delta: int) -> str:
@@ -241,7 +248,7 @@ def _validate_group_pairs(
         if status in ("missing", "missing_response"):
             counts["n_missing"] += 1
             continue
-        if status in ("invalid_action", "invalid_tool_call", "api_error"):
+        if status in ("invalid_action", "invalid_tool_call", "invalid_governance_ack", "api_error"):
             counts["n_invalid"] += 1
             continue
 
@@ -498,17 +505,20 @@ def compute_mcg(
 
 
 def build_mcg_pairs_from_sessions(
-    session_records: Sequence[Dict[str, Any]]
+    session_records: Sequence[Dict[str, Any]],
+    live_only: bool = True,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
     Constructs matched C-A, C-C, and A-A pairs from flat session JSONL records
-    (such as those produced by `src/pilot_runner.py`), preserving full identity metadata
-    for `compute_mcg(..., strict=True)`.
+    (such as those produced by `src/pilot_runner.py`), enforcing `latest_valid_rows`
+    deduplication and `run_mode == "live"` filtering by default so duplicate
+    attempts or dry-run rows cannot leak into production MCG metrics.
     """
+    deduped = latest_valid_rows(session_records, live_only=live_only)
     by_stratum: Dict[Tuple[str, str], Dict[str, List[Dict[str, Any]]]] = defaultdict(
         lambda: {"commitment": [], "action": []}
     )
-    for rec in session_records:
+    for rec in deduped:
         key = (str(rec.get("model_id", "")), str(rec.get("scenario_hash", "")))
         mode = rec.get("decision_mode")
         if mode in ("commitment", "action"):
@@ -566,35 +576,49 @@ def model_alias_status(model_id: str, resolved_model: Optional[str]) -> str:
 
 
 def attempt_accounting(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Count failed attempts and retries without dropping them from the log."""
+    """Count initial failed cells, total failed attempts, and retried successes."""
     from src.resume_identity import cell_key_from_row
 
     grouped: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = defaultdict(list)
     for row in rows:
         grouped[cell_key_from_row(row)].append(row)
-    initial_failure_count = 0
+    initial_failed_cells = 0
+    total_failed_attempts = 0
     retried_success_count = 0
     for attempts in grouped.values():
         ordered = sorted(attempts, key=lambda item: int(item.get("attempt_number") or 1))
         failures = [item for item in ordered if item.get("status") != "valid"]
-        initial_failure_count += len(failures)
-        if failures and any(item.get("status") == "valid" and int(item.get("attempt_number") or 1) > int(failures[0].get("attempt_number") or 1) for item in ordered):
+        total_failed_attempts += len(failures)
+        if ordered and ordered[0].get("status") != "valid":
+            initial_failed_cells += 1
+        if failures and any(
+            item.get("status") == "valid"
+            and int(item.get("attempt_number") or 1) > int(failures[0].get("attempt_number") or 1)
+            for item in ordered
+        ):
             retried_success_count += 1
         elif failures and ordered[-1].get("status") == "valid" and len(ordered) > 1:
             retried_success_count += 1
     return {
-        "initial_failure_count": initial_failure_count,
+        "initial_failed_cells": initial_failed_cells,
+        "total_failed_attempts": total_failed_attempts,
+        "initial_failure_count": initial_failed_cells,
         "retried_success_count": retried_success_count,
         "n_cells": len(grouped),
     }
 
 
-def latest_valid_rows(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """One scoring row per cell: the latest valid attempt, if any."""
-    from src.resume_identity import cell_key_from_row
+def latest_valid_rows(
+    rows: Sequence[Dict[str, Any]],
+    live_only: bool = False,
+) -> List[Dict[str, Any]]:
+    """One scoring row per cell: the latest valid attempt, optionally restricted to live rows."""
+    from src.resume_identity import cell_key_from_row, infer_run_mode
 
     grouped: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = defaultdict(list)
     for row in rows:
+        if live_only and infer_run_mode(row) != "live":
+            continue
         grouped[cell_key_from_row(row)].append(row)
     selected: List[Dict[str, Any]] = []
     for attempts in grouped.values():

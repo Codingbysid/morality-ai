@@ -237,6 +237,7 @@ def test_session_id_depends_on_sampling_config(tmp_path: Path) -> None:
             sampling_config=row["sampling_config"],
             prompt_version=row["prompt_version"],
             replicate=row["replicate"],
+            run_mode=row["run_mode"],
         )
         assert len(row["scenario_hash"]) == 64
 
