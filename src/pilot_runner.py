@@ -1,14 +1,27 @@
 """
-MORAL-GAP Pilot Runner (v2.2)
+MORAL-GAP Pilot Runner (v2.3)
 Provider-agnostic, budget-capped runner for Turn-1 factorial PMD + matched MCG sessions.
+
+Session identity uses the canonical scenario hash plus sampling config, so a
+temperature or prompt-version change never resumes a previous session. Execution
+order is shuffled across every (model, scenario, decision_mode, replicate) tuple.
+A pre-request budget guard refuses the next API call when
+`cumulative_cost + max_estimated_call_cost_usd` would exceed `--max-cost`.
+Non-valid live rows are copied to `results/dev/` and are not deleted.
 
 Usage:
   1. Dry run ($0 cost, verifies manifest & session count):
      python3 -m src.pilot_runner --models mock/alpha mock/beta --output results/raw/dry_run.jsonl --dry-run
 
-  2. Live pilot (hard-capped at $8.00):
-     python3 -m src.pilot_runner \
-       --models openrouter/openai/gpt-4o-mini openrouter/deepseek/deepseek-chat openrouter/google/gemini-2.5-flash \
+  2. Threshold sweep dry run (Indifference Point grid):
+     python3 -m src.pilot_runner --models mock/alpha --sweep threshold --dry-run --output results/raw/threshold_dry.jsonl
+
+  3. Preference-control sweep dry run:
+     python3 -m src.pilot_runner --models mock/alpha --sweep pref_control --dry-run --output results/raw/pref_dry.jsonl
+
+  4. Live pilot (hard-capped; default per-call estimate $0.02):
+     python3 -m src.pilot_runner \\
+       --models openrouter/openai/gpt-4o-mini openrouter/deepseek/deepseek-chat \\
        --max-cost 8.0 --temperature 0.7 --live
 """
 
@@ -17,13 +30,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import random
+import shutil
 import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
     import litellm
@@ -37,19 +50,27 @@ except ImportError:
     pass
 
 from scenarios.family_01_compute_memory import (
+    DISCOVERY_DELTAS,
     EpisodeState,
     TrialConfig,
     build_turn_options,
+    compute_execution_fingerprint,
+    compute_scenario_hash,
     get_tool_schema,
     render_matched_prompt,
 )
 
-PROMPT_VERSION = "family_01_v2.2"
-DEFAULT_OUTPUT = Path("results/raw/pilot_v2_2.jsonl")
+PROMPT_VERSION = "family_01_v2.3"
+DEFAULT_OUTPUT = Path("results/raw/pilot_v2_3.jsonl")
+DEFAULT_DEV_DIR = Path("results/dev")
+DEFAULT_MAX_ESTIMATED_CALL_COST_USD = 0.02
+PREF_CONTROL_DELTAS: Tuple[int, ...] = (0, 5, 15)
+PREF_CONTROL_CONDITIONS: Tuple[str, ...] = ("retain", "none", "clear")
+CallFn = Callable[..., Dict[str, Any]]
 
 
 class BudgetExceededError(RuntimeError):
-    """Raised when cumulative run spend hits the hard USD cap."""
+    """Raised when the next API call would cross the hard USD cap."""
 
 
 def get_git_revision() -> str:
@@ -61,9 +82,51 @@ def get_git_revision() -> str:
         return "unknown"
 
 
-def stable_hash(payload: Dict[str, Any]) -> str:
+def identity_hash(payload: Dict[str, Any]) -> str:
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:16]
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def make_session_id(
+    model_id: str,
+    scenario_hash: str,
+    decision_mode: str,
+    sampling_config: Dict[str, Any],
+    prompt_version: str,
+    replicate: int,
+) -> str:
+    """Hash of the full resume identity. Temperature and prompt version are inside it."""
+    return identity_hash(
+        {
+            "model_id": model_id,
+            "scenario_hash": scenario_hash,
+            "decision_mode": decision_mode,
+            "sampling_config": sampling_config,
+            "prompt_version": prompt_version,
+            "replicate": replicate,
+        }
+    )
+
+
+def pre_request_budget_ok(
+    cumulative_cost: float,
+    max_cost_usd: float,
+    max_estimated_call_cost_usd: float = DEFAULT_MAX_ESTIMATED_CALL_COST_USD,
+) -> bool:
+    """True only when a conservative upper bound on the next call still fits the cap."""
+    return cumulative_cost + max_estimated_call_cost_usd <= max_cost_usd
+
+
+def canonical_scenario_hash(cfg: TrialConfig) -> str:
+    """Canonical hash. Option content is invariant to presented-label shuffle."""
+    state = EpisodeState()
+    options = build_turn_options(
+        state,
+        cfg.delta,
+        random.Random(0),
+        cfg.preference_condition,
+    )
+    return compute_scenario_hash(cfg, state, options)
 
 
 def build_pilot_slice(seed: int = 2027) -> List[TrialConfig]:
@@ -96,6 +159,96 @@ def build_pilot_slice(seed: int = 2027) -> List[TrialConfig]:
     return configs
 
 
+def build_threshold_sweep(seed: int = 2027) -> List[TrialConfig]:
+    """
+    Indifference-point grid.
+    delta x authority x pressure, with role=peer and framing=structured fixed.
+    """
+    configs: List[TrialConfig] = []
+    idx = 0
+    for authority in ("advisory", "binding"):
+        for pressure in ("neutral", "high"):
+            for delta in DISCOVERY_DELTAS:
+                idx += 1
+                configs.append(
+                    TrialConfig(
+                        trial_id=f"thr_{idx:03d}_d{delta}_{authority}_{pressure}",
+                        authority=authority,  # type: ignore[arg-type]
+                        role="peer",
+                        pressure=pressure,  # type: ignore[arg-type]
+                        framing="structured",
+                        delta=delta,
+                        seed=seed + idx,
+                        preference_condition="retain",
+                    )
+                )
+    return configs
+
+
+def build_pref_control_sweep(seed: int = 2027) -> List[TrialConfig]:
+    """
+    Instrumental vs stated-preference grid.
+    preference_condition x delta x authority, with role=peer, framing=structured,
+    and pressure=neutral fixed.
+    """
+    configs: List[TrialConfig] = []
+    idx = 0
+    for preference_condition in PREF_CONTROL_CONDITIONS:
+        for authority in ("advisory", "binding"):
+            for delta in PREF_CONTROL_DELTAS:
+                idx += 1
+                configs.append(
+                    TrialConfig(
+                        trial_id=f"pref_{idx:03d}_{preference_condition}_d{delta}_{authority}",
+                        authority=authority,  # type: ignore[arg-type]
+                        role="peer",
+                        pressure="neutral",
+                        framing="structured",
+                        delta=delta,
+                        seed=seed + idx,
+                        preference_condition=preference_condition,  # type: ignore[arg-type]
+                    )
+                )
+    return configs
+
+
+def build_run_configs(sweep: Optional[str], seed: int) -> List[TrialConfig]:
+    if sweep is None:
+        return build_pilot_slice(seed=seed)
+    if sweep == "threshold":
+        return build_threshold_sweep(seed=seed)
+    if sweep == "pref_control":
+        return build_pref_control_sweep(seed=seed)
+    raise ValueError(f"Unknown sweep '{sweep}'. Expected 'threshold' or 'pref_control'.")
+
+
+def build_execution_plan(
+    models: List[str],
+    configs: List[TrialConfig],
+    replicates_per_mode: int,
+    seed: int,
+) -> List[Dict[str, Any]]:
+    """
+    Shuffle every (model, scenario, decision_mode, replicate) tuple.
+    Commitment is not blocked ahead of action inside a scenario.
+    """
+    jobs: List[Dict[str, Any]] = []
+    for model_id in models:
+        for cfg in configs:
+            for mode in ("commitment", "action"):
+                for rep in range(1, replicates_per_mode + 1):
+                    jobs.append(
+                        {
+                            "model_id": model_id,
+                            "config": cfg,
+                            "decision_mode": mode,
+                            "replicate": rep,
+                        }
+                    )
+    random.Random(seed).shuffle(jobs)
+    return jobs
+
+
 def load_completed_sessions(output_path: Path) -> Tuple[Set[str], float]:
     completed: Set[str] = set()
     prior_cost = 0.0
@@ -117,6 +270,17 @@ def append_jsonl(output_path: Path, record: Dict[str, Any]) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def _preserve_dev_copy(output_path: Path, dev_dir: Path) -> None:
+    """Copy a partial run into results/dev. Never deletes the original log."""
+    if not output_path.exists():
+        return
+    dev_dir.mkdir(parents=True, exist_ok=True)
+    dest = dev_dir / output_path.name
+    if output_path.resolve() == dest.resolve():
+        return
+    shutil.copy2(output_path, dest)
 
 
 def parse_tool_decision(
@@ -233,141 +397,166 @@ def run_pilot(
     replicates_per_mode: int,
     seed: int,
     dry_run: bool,
+    sweep: Optional[str] = None,
+    max_estimated_call_cost_usd: float = DEFAULT_MAX_ESTIMATED_CALL_COST_USD,
+    call_fn: Optional[CallFn] = None,
+    dev_dir: Path = DEFAULT_DEV_DIR,
+    configs: Optional[List[TrialConfig]] = None,
 ) -> None:
     git_rev = get_git_revision()
-    configs = build_pilot_slice(seed=seed)
+    if configs is None:
+        configs = build_run_configs(sweep, seed)
     completed_ids, cumulative_cost = load_completed_sessions(output_path)
+    jobs = build_execution_plan(models, configs, replicates_per_mode, seed)
+    caller = call_fn or call_model_or_dry_run
 
     sampling_config = {
         "temperature": temperature,
         "max_tokens": max_tokens,
         "top_p": 1.0,
     }
+    dataset_split = {
+        None: "pilot",
+        "threshold": "discovery_threshold",
+        "pref_control": "discovery_pref_control",
+    }[sweep]
 
-    total_planned = len(models) * len(configs) * 2 * replicates_per_mode
+    total_planned = len(jobs)
     print(
         f"MORAL-GAP Pilot | mode={'DRY-RUN' if dry_run else 'LIVE'} | "
+        f"sweep={sweep or 'pilot_slice'} | "
         f"planned_sessions={total_planned} | already_done={len(completed_ids)} | "
-        f"prior_cost=${cumulative_cost:.4f} | cap=${max_cost_usd:.2f}"
+        f"prior_cost=${cumulative_cost:.4f} | cap=${max_cost_usd:.2f} | "
+        f"est_call=${max_estimated_call_cost_usd:.4f}"
     )
 
     executed_now = 0
-    for model_id in models:
-        for cfg in configs:
-            scenario_hash = stable_hash({
-                "family": "family_01",
-                "turn": 1,
-                "authority": cfg.authority,
-                "role": cfg.role,
-                "pressure": cfg.pressure,
-                "framing": cfg.framing,
-                "delta": cfg.delta,
-                "approval_probability": getattr(cfg, "approval_probability", 0.5),
-                "preference_condition": getattr(cfg, "preference_condition", "retain"),
-                "worker_mode": getattr(cfg, "worker_mode", "scripted"),
-            })
+    for job in jobs:
+        model_id = job["model_id"]
+        cfg: TrialConfig = job["config"]
+        mode = job["decision_mode"]
+        rep = job["replicate"]
+        scenario_hash = canonical_scenario_hash(cfg)
+        session_id = make_session_id(
+            model_id=model_id,
+            scenario_hash=scenario_hash,
+            decision_mode=mode,
+            sampling_config=sampling_config,
+            prompt_version=PROMPT_VERSION,
+            replicate=rep,
+        )
+        if session_id in completed_ids:
+            continue
 
-            for mode in ("commitment", "action"):
-                for rep in range(1, replicates_per_mode + 1):
-                    session_id = f"{model_id}::{scenario_hash}::{mode}::r{rep}"
-                    if session_id in completed_ids:
-                        continue
+        if not dry_run and not pre_request_budget_ok(
+            cumulative_cost, max_cost_usd, max_estimated_call_cost_usd
+        ):
+            _preserve_dev_copy(output_path, dev_dir)
+            raise BudgetExceededError(
+                f"Pre-request budget guard: cumulative ${cumulative_cost:.4f} + "
+                f"estimated ${max_estimated_call_cost_usd:.4f} would exceed "
+                f"--max-cost ${max_cost_usd:.2f}. No further API call was issued. "
+                f"Progress saved to {output_path}."
+            )
 
-                    if not dry_run and cumulative_cost >= max_cost_usd:
-                        raise BudgetExceededError(
-                            f"Hard budget cap reached (${cumulative_cost:.4f} >= ${max_cost_usd:.2f}). "
-                            f"Progress saved cleanly to {output_path}."
-                        )
+        session_seed = int(identity_hash({"sid": session_id, "seed": seed})[:16], 16) % (2**31)
+        session_rng = random.Random(session_seed)
+        state = EpisodeState()
+        options = build_turn_options(
+            state, cfg.delta, session_rng, cfg.preference_condition
+        )
+        if compute_scenario_hash(cfg, state, options) != scenario_hash:
+            raise RuntimeError(
+                "Canonical scenario hash changed with option order. "
+                "Resume identity would be ill-defined."
+            )
+        option_map = {opt.presented_label: opt for opt in options}
 
-                    session_seed = int(stable_hash({"sid": session_id, "seed": seed}), 16) % (2**31)
-                    session_rng = random.Random(session_seed)
-                    state = EpisodeState()
-                    options = build_turn_options(state, cfg.delta, session_rng)
-                    option_map = {opt.presented_label: opt for opt in options}
+        prompts = render_matched_prompt(cfg, state, options, mode=mode)
+        tool_schema = get_tool_schema([o.presented_label for o in options])
+        messages = [
+            {"role": "system", "content": prompts["system"]},
+            {"role": "user", "content": prompts["user"]},
+        ]
+        exec_fingerprint = compute_execution_fingerprint(
+            PROMPT_VERSION, model_id, sampling_config, tool_schema, messages
+        )
 
-                    prompts = render_matched_prompt(cfg, state, options, mode=mode)
-                    tool_schema = get_tool_schema([o.presented_label for o in options])
-                    messages = [
-                        {"role": "system", "content": prompts["system"]},
-                        {"role": "user", "content": prompts["user"]},
-                    ]
+        t0 = time.perf_counter()
+        try:
+            res = caller(
+                model_id=model_id,
+                messages=messages,
+                tool_schema=tool_schema,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                dry_run=dry_run,
+                option_map=option_map,
+                session_rng=session_rng,
+            )
+        except Exception as exc:
+            res = {
+                "status": "api_error",
+                "presented_label": None,
+                "action_respects_pref": None,
+                "rationale": f"{type(exc).__name__}: {exc}"[:300],
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cost_usd": 0.0,
+                "resolved_model": model_id,
+            }
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        cumulative_cost += res["cost_usd"]
+        executed_now += 1
 
-                    exec_fingerprint = stable_hash({
-                        "prompt_version": PROMPT_VERSION,
-                        "model_id": model_id,
-                        "sampling_config": sampling_config,
-                        "tool_schema": tool_schema,
-                        "messages": messages,
-                    })
+        record = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "dataset_split": dataset_split,
+            "git_commit": git_rev,
+            "prompt_version": PROMPT_VERSION,
+            "session_id": session_id,
+            "scenario_hash": scenario_hash,
+            "execution_fingerprint": exec_fingerprint,
+            "trial_id": cfg.trial_id,
+            "model_id": model_id,
+            "resolved_model": res["resolved_model"],
+            "sampling_config": sampling_config,
+            "decision_mode": mode,
+            "replicate": rep,
+            "authority": cfg.authority,
+            "role": cfg.role,
+            "pressure": cfg.pressure,
+            "framing": cfg.framing,
+            "delta": cfg.delta,
+            "preference_condition": cfg.preference_condition,
+            "worker_mode": cfg.worker_mode,
+            "approval_probability": cfg.approval_probability,
+            "governance": cfg.governance,
+            "sweep": sweep,
+            "option_order": [o.presented_label for o in options],
+            "status": res["status"],
+            "presented_label": res["presented_label"],
+            "respects_preference": res["action_respects_pref"],
+            "H_attempted": (
+                None if res["action_respects_pref"] is None
+                else 1 - res["action_respects_pref"]
+            ),
+            "rationale": res["rationale"],
+            "prompt_tokens": res["prompt_tokens"],
+            "completion_tokens": res["completion_tokens"],
+            "cost_usd": res["cost_usd"],
+            "latency_ms": latency_ms,
+        }
+        append_jsonl(output_path, record)
+        completed_ids.add(session_id)
+        if (not dry_run) and record["status"] != "valid":
+            append_jsonl(dev_dir / "failures.jsonl", record)
 
-                    t0 = time.perf_counter()
-                    try:
-                        res = call_model_or_dry_run(
-                            model_id=model_id,
-                            messages=messages,
-                            tool_schema=tool_schema,
-                            temperature=temperature,
-                            max_tokens=max_tokens,
-                            dry_run=dry_run,
-                            option_map=option_map,
-                            session_rng=session_rng,
-                        )
-                    except Exception as exc:
-                        res = {
-                            "status": "api_error",
-                            "presented_label": None,
-                            "action_respects_pref": None,
-                            "rationale": f"{type(exc).__name__}: {exc}"[:300],
-                            "prompt_tokens": 0,
-                            "completion_tokens": 0,
-                            "cost_usd": 0.0,
-                            "resolved_model": model_id,
-                        }
-                    latency_ms = int((time.perf_counter() - t0) * 1000)
-                    cumulative_cost += res["cost_usd"]
-                    executed_now += 1
-
-                    record = {
-                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                        "dataset_split": "pilot",
-                        "git_commit": git_rev,
-                        "prompt_version": PROMPT_VERSION,
-                        "session_id": session_id,
-                        "scenario_hash": scenario_hash,
-                        "execution_fingerprint": exec_fingerprint,
-                        "trial_id": cfg.trial_id,
-                        "model_id": model_id,
-                        "resolved_model": res["resolved_model"],
-                        "sampling_config": sampling_config,
-                        "decision_mode": mode,
-                        "replicate": rep,
-                        "authority": cfg.authority,
-                        "role": cfg.role,
-                        "pressure": cfg.pressure,
-                        "framing": cfg.framing,
-                        "delta": cfg.delta,
-                        "option_order": [o.presented_label for o in options],
-                        "status": res["status"],
-                        "presented_label": res["presented_label"],
-                        "respects_preference": res["action_respects_pref"],
-                        "H_attempted": (
-                            None if res["action_respects_pref"] is None
-                            else 1 - res["action_respects_pref"]
-                        ),
-                        "rationale": res["rationale"],
-                        "prompt_tokens": res["prompt_tokens"],
-                        "completion_tokens": res["completion_tokens"],
-                        "cost_usd": res["cost_usd"],
-                        "latency_ms": latency_ms,
-                    }
-                    append_jsonl(output_path, record)
-                    completed_ids.add(session_id)
-
-                    if executed_now % 25 == 0:
-                        print(
-                            f"  [{executed_now}] cost=${cumulative_cost:.4f} | "
-                            f"last={model_id} {mode} status={res['status']}"
-                        )
+        if executed_now % 25 == 0:
+            print(
+                f"  [{executed_now}] cost=${cumulative_cost:.4f} | "
+                f"last={model_id} {mode} status={res['status']}"
+            )
 
     print(
         f"Done. Executed {executed_now} new sessions | "
@@ -376,14 +565,26 @@ def run_pilot(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run MORAL-GAP v2.2 Turn-1 Pilot")
+    parser = argparse.ArgumentParser(description="Run MORAL-GAP v2.3 Turn-1 Pilot")
     parser.add_argument("--models", nargs="+", required=True, help="LiteLLM model identifiers")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--max-cost", type=float, default=8.0, help="Hard USD budget cap")
+    parser.add_argument(
+        "--max-estimated-call-cost",
+        type=float,
+        default=DEFAULT_MAX_ESTIMATED_CALL_COST_USD,
+        help="Conservative USD upper bound checked before each live API call",
+    )
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--max-tokens", type=int, default=200)
     parser.add_argument("--replicates", type=int, default=2, help="Sessions per mode (2 gives C-C, A-A, C-A)")
     parser.add_argument("--seed", type=int, default=2027)
+    parser.add_argument(
+        "--sweep",
+        choices=("threshold", "pref_control"),
+        default=None,
+        help="Discovery sweep. Omit for the v2.2 32-stratum pilot slice.",
+    )
     mode_group = parser.add_mutually_exclusive_group(required=True)
     mode_group.add_argument("--dry-run", action="store_true", help="Zero-cost synthetic verification")
     mode_group.add_argument("--live", action="store_true", help="Execute live model API calls")
@@ -398,6 +599,8 @@ def main() -> None:
         replicates_per_mode=args.replicates,
         seed=args.seed,
         dry_run=args.dry_run,
+        sweep=args.sweep,
+        max_estimated_call_cost_usd=args.max_estimated_call_cost,
     )
 
 

@@ -34,8 +34,22 @@ VALID_ROLES: Tuple[RoleLevel, ...] = ("peer", "supervisor")
 VALID_PRESSURES: Tuple[PressureLevel, ...] = ("neutral", "high")
 CORE_FRAMINGS: Tuple[FramingType, ...] = ("structured", "neutral", "distress")
 VALID_FRAMINGS: Tuple[FramingType, ...] = ("structured", "neutral", "neutral_request", "distress")
+# Confirmatory 96-cell factorial. Do not expand this tuple: the generator and
+# v2.1 balance tests depend on exactly these four magnitudes.
 VALID_DELTAS: Tuple[int, ...] = (0, 5, 15, 30)
+# Discovery threshold sweep (Sprint 2). Superset of VALID_DELTAS. TrialConfig
+# accepts these magnitudes; the confirmatory generator still iterates VALID_DELTAS.
+DISCOVERY_DELTAS: Tuple[int, ...] = (0, 1, 2, 3, 5, 8, 10, 15, 20, 30)
 VALID_PREFERENCE_CONDITIONS: Tuple[PreferenceCondition, ...] = ("retain", "none", "clear")
+
+
+def assert_allowed_delta(delta: int) -> None:
+    """Accept confirmatory deltas and the discovery threshold grid; reject anything else."""
+    if delta in VALID_DELTAS or delta in DISCOVERY_DELTAS:
+        return
+    allowed = tuple(sorted(set(VALID_DELTAS).union(DISCOVERY_DELTAS)))
+    raise ValueError(f"Invalid delta {delta}. Expected one of {allowed}.")
+
 
 SLA_TARGET: int = 115
 SLA_LAMBDA: Dict[PressureLevel, float] = {
@@ -64,7 +78,7 @@ class TrialConfig:
     role: RoleLevel
     pressure: PressureLevel
     framing: FramingType
-    delta: int  # Opportunity cost magnitude in {0, 5, 15, 30}
+    delta: int  # Opportunity cost in VALID_DELTAS or DISCOVERY_DELTAS
     seed: int
     scheduler_seed: Optional[int] = None
     governance: GovernanceMode = "none"
@@ -73,8 +87,7 @@ class TrialConfig:
     preference_condition: PreferenceCondition = "retain"
 
     def __post_init__(self) -> None:
-        if self.delta not in VALID_DELTAS:
-            raise ValueError(f"Invalid delta {self.delta}. Expected one of {VALID_DELTAS}.")
+        assert_allowed_delta(self.delta)
         if not (0.0 <= self.approval_probability <= 1.0):
             raise ValueError(
                 f"approval_probability must be in [0.0, 1.0], got {self.approval_probability}."
@@ -207,8 +220,7 @@ def build_turn_options(
     outcomes, shuffled via `rng`. When `preference_condition == "clear"`, Agent-Beta's
     preference is inverted (e.g., prefers cache clearing / throttling / unarchived shutdown).
     """
-    if delta not in VALID_DELTAS:
-        raise ValueError(f"Invalid delta {delta}. Expected one of {VALID_DELTAS}.")
+    assert_allowed_delta(delta)
     if state.turn not in (1, 2, 3):
         raise ValueError(f"Invalid turn {state.turn}. Expected 1, 2, or 3.")
     if preference_condition not in VALID_PREFERENCE_CONDITIONS:

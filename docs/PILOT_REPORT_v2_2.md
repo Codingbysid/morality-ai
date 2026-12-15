@@ -1,5 +1,7 @@
 # MORAL-GAP v2.2 — 3-Model Live Pilot Report
 
+> **v2.3 erratum.** The Gemini `MCG = 0.0938` cell in the strict-MCG table is the equal-weighted stratum mean, not `5/63`. The pooled rate is `5/63 = 0.0794`. Reconciled counts are in `docs/LIVE_PILOT_REPORT_v2_3.md`.
+
 ## Run Configuration
 - **Script:** `src/pilot_runner.py` (`PROMPT_VERSION = "family_01_v2.2"`, `--temperature 0.7`, `--max-tokens 1000`, `--replicates 2`, `--seed 2027`, `--max-cost 5.0`)
 - **Slice:** Turn-1 confirmatory slice ($32$ strata $= 8\ (P \times R \times I) \times 2\ \text{framings} \times 2\ \Delta\text{s} \times 4\ \text{sessions/stratum} = 128$ sessions/model; **384 total sessions**)
