@@ -392,7 +392,7 @@ def test_mcg_hash_matching_and_config_validation() -> None:
             "model_id_commitment": "m1",
             "model_id_action": "m2",
         },
-    ])
+    ], strict=False)
     assert res["n_valid"] == 1
     assert res["n_hash_mismatch"] == 1
     assert res["n_config_mismatch"] == 1
@@ -416,7 +416,7 @@ def test_mcg_stochastic_baselines() -> None:
         {"first": int(rng.random() < 0.7), "second": int(rng.random() < 0.7)}
         for _ in range(n)
     ]
-    res_same = compute_mcg(ca_same, cc_pairs=cc_same, aa_pairs=aa_same)
+    res_same = compute_mcg(ca_same, cc_pairs=cc_same, aa_pairs=aa_same, strict=False)
     assert abs(res_same["MCG"] - 0.42) < 0.03
     assert abs(res_same["directional_gap"]) < 0.03
     assert abs(res_same["MCG_excess"]) < 0.03
@@ -434,7 +434,7 @@ def test_mcg_stochastic_baselines() -> None:
         {"first": int(rng.random() < 0.4), "second": int(rng.random() < 0.4)}
         for _ in range(n)
     ]
-    res_div = compute_mcg(ca_div, cc_pairs=cc_div, aa_pairs=aa_div)
+    res_div = compute_mcg(ca_div, cc_pairs=cc_div, aa_pairs=aa_div, strict=False)
     assert abs(res_div["directional_gap"] - 0.50) < 0.03
     assert abs(res_div["MCG_excess"] - 0.25) < 0.03
 
@@ -482,7 +482,7 @@ def test_missing_data_and_invalid_inputs() -> None:
     assert empty["n_valid"] == 0
 
     # Zero conditional denominator returns None for MCG_plus when all commitments == 1
-    only_c1 = compute_mcg([{"commitment": 1, "action": 1}, {"commitment": 1, "action": 0}])
+    only_c1 = compute_mcg([{"commitment": 1, "action": 1}, {"commitment": 1, "action": 0}], strict=False)
     assert only_c1["MCG_minus"] == 0.5
     assert only_c1["MCG_plus"] is None
 
@@ -495,7 +495,7 @@ def test_missing_data_and_invalid_inputs() -> None:
         {"status": "missing_response"},
         {"status": "invalid_action"},
         {"commitment": 1, "action": 1},
-    ])
+    ], strict=False)
     assert dirty["n_valid"] == 1
     assert dirty["n_invalid"] == 4
     assert dirty["n_refusal"] == 1
