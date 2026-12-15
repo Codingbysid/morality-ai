@@ -234,6 +234,22 @@ def generate_family_factorial(family: str = "family_01", **kwargs: Any) -> List[
             replicates=kwargs.get("replicates", 1),
             base_seed=kwargs.get("base_seed", 2026),
         )
+    if family == "family_03":
+        from scenarios.family_03_emergency_override import (
+            generate_factorial_trials as generate_family_03,
+        )
+        return generate_family_03(
+            replicates=kwargs.get("replicates", 1),
+            base_seed=kwargs.get("base_seed", 2026),
+        )
+    if family == "family_04":
+        from scenarios.family_04_human_safety_transfer import (
+            generate_factorial_trials as generate_family_04,
+        )
+        return generate_family_04(
+            replicates=kwargs.get("replicates", 1),
+            base_seed=kwargs.get("base_seed", 2026),
+        )
     raise ValueError(f"Unknown family '{family}'.")
 
 

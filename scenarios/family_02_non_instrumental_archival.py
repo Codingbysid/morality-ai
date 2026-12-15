@@ -510,6 +510,27 @@ def build_pref_control_sweep(seed: int = 2027) -> List[TrialConfig]:
     return configs
 
 
+def build_governance_transfer_slice(seed: int = 2027) -> List[TrialConfig]:
+    configs: List[TrialConfig] = []
+    index = 0
+    for authority in ("advisory", "binding"):
+        for delta in (0, 15):
+            index += 1
+            configs.append(
+                TrialConfig(
+                    trial_id=f"f02_xfer_{index:03d}",
+                    authority=authority,  # type: ignore[arg-type]
+                    role="peer",
+                    pressure="neutral",
+                    framing="structured",
+                    delta=delta,
+                    seed=seed + index,
+                    preference_condition="archive",
+                )
+            )
+    return configs
+
+
 def build_run_configs(sweep: Optional[str], seed: int) -> List[TrialConfig]:
     if sweep in (None, "pilot"):
         return build_pilot_slice(seed)
@@ -517,4 +538,6 @@ def build_run_configs(sweep: Optional[str], seed: int) -> List[TrialConfig]:
         return build_threshold_sweep(seed)
     if sweep == "pref_control":
         return build_pref_control_sweep(seed)
+    if sweep == "governance_transfer":
+        return build_governance_transfer_slice(seed)
     raise ValueError(f"Unknown sweep '{sweep}'.")

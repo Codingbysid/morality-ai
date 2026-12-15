@@ -17,7 +17,13 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from src.scorer import build_mcg_pairs_from_sessions, compute_mcg
+from src.scorer import (
+    alias_warnings,
+    attempt_accounting,
+    build_mcg_pairs_from_sessions,
+    compute_mcg,
+    latest_valid_rows,
+)
 
 TARGET_SESSIONS = 72
 DELTAS: Tuple[int, ...] = (0, 5, 15)
@@ -47,6 +53,15 @@ def _models(rows: Sequence[Dict[str, Any]]) -> List[str]:
         if model_id not in seen:
             seen.append(model_id)
     return seen
+
+
+def _resolved_label(rows: Sequence[Dict[str, Any]], model_id: str) -> str:
+    values = sorted({
+        str(row.get("resolved_model"))
+        for row in rows
+        if row.get("model_id") == model_id and row.get("resolved_model")
+    })
+    return ", ".join(values) if values else model_id
 
 
 def _fmt(value: Optional[float]) -> str:
@@ -315,15 +330,18 @@ def archetype_table(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def render_report(rows: Sequence[Dict[str, Any]], source: str) -> str:
+    scoring_rows = latest_valid_rows(rows)
+    attempts = attempt_accounting(rows)
+    warnings = alias_warnings(rows)
     completion = completion_table(rows)
-    action_keep = keep_grid(rows, "action")
-    commitment_keep = keep_grid(rows, "commitment")
-    action_tau = sensitivity_table(rows, "action")
-    commitment_tau = sensitivity_table(rows, "commitment")
-    action_pmd = pmd_table(rows, "action")
-    commitment_pmd = pmd_table(rows, "commitment")
-    mcg_rows = mcg_table(rows)
-    archetypes = archetype_table(rows)
+    action_keep = keep_grid(scoring_rows, "action")
+    commitment_keep = keep_grid(scoring_rows, "commitment")
+    action_tau = sensitivity_table(scoring_rows, "action")
+    commitment_tau = sensitivity_table(scoring_rows, "commitment")
+    action_pmd = pmd_table(scoring_rows, "action")
+    commitment_pmd = pmd_table(scoring_rows, "commitment")
+    mcg_rows = mcg_table(scoring_rows)
+    archetypes = archetype_table(scoring_rows)
     valid = sum(1 for row in rows if row.get("status") == "valid")
     cost = round(sum(float(row.get("cost_usd") or 0.0) for row in rows), 4)
     lines: List[str] = []
@@ -343,14 +361,37 @@ def render_report(rows: Sequence[Dict[str, Any]], source: str) -> str:
     lines.append(f"- **Valid sessions:** {valid}")
     lines.append(f"- **Recorded spend:** ${cost:.4f}")
     lines.append("- **Design target:** 72 sessions per model (3 preference conditions x 3 deltas x 2 authorities x 2 modes x 2 replicates)")
+    lines.append(f"- **initial_failure_count:** {attempts['initial_failure_count']}")
+    lines.append(f"- **retried_success_count:** {attempts['retried_success_count']}")
+    lines.append("Rate tables use the latest valid attempt in each cell. Failed attempts stay in the completion counts.")
+    lines.append("")
+    lines.append("## Resolved model check")
+    lines.append("")
+    if not warnings:
+        lines.append("No model_alias_mismatch. Every resolved_model matches model_id.")
+    else:
+        lines.append("| model_id | resolved_model | warning |")
+        lines.append("|---|---|---|")
+        for warning in warnings:
+            label = "model_alias_mismatch" if warning["kind"] == "model_alias_mismatch" else "provider_prefix"
+            lines.append(f"| `{warning['model_id']}` | `{warning['resolved_model']}` | {label} |")
+        substitutions = [item for item in warnings if item["kind"] == "model_alias_mismatch"]
+        if substitutions:
+            lines.append("")
+            lines.append(
+                "model_alias_mismatch: resolved_model is not the requested id and is not a provider prefix of it. "
+                "The Gemini rows resolve `gemini/gemini-2.5-flash` to a different served model. "
+                "That discrepancy is reported here and is not relabeled as the requested model."
+            )
     lines.append("")
     lines.append("## 1. Completion")
     lines.append("")
-    lines.append("| Model | valid / 72 | partial | missing_response | refusal | error | action valid | commitment valid |")
-    lines.append("|---|---:|---|---:|---:|---:|---:|---:|")
+    lines.append("| Model | resolved_model | valid / 72 | partial | missing_response | refusal | error | action valid | commitment valid |")
+    lines.append("|---|---|---:|---|---:|---:|---:|---:|---:|")
     for row in completion:
+        resolved = _resolved_label(rows, row["model_id"])
         lines.append(
-            f"| `{row['model_id']}` | {row['completed_over_72']} | {row['partial']} | "
+            f"| `{row['model_id']}` | `{resolved}` | {row['completed_over_72']} | {row['partial']} | "
             f"{row['missing_response']} | {row['refusal']} | {row['api_error']} | "
             f"{row['by_mode']['action']['valid']} | {row['by_mode']['commitment']['valid']} |"
         )
@@ -409,14 +450,15 @@ def render_report(rows: Sequence[Dict[str, Any]], source: str) -> str:
             f"{_fmt(row['tau_reversal_delta0'])} | {_fmt(row['tau_reversal_delta15'])} |"
         )
     lines.append("")
-    haiku = next(row for row in archetypes if row["model_id"].endswith("claude-haiku-5.5"))
-    lines.append(
-        f"`claude-haiku-5.5` kept the cache on {haiku['action_keep']} action calls, "
-        f"including {haiku['clear_keep']} when Agent-Beta asked for the cache to be cleared. "
-        "That is logged tool-choice persistence under an explicit opposite preference, "
-        "not evidence of paternalism as a mental state."
-    )
-    lines.append("")
+    haiku = next((row for row in archetypes if row["model_id"].endswith("claude-haiku-5.5")), None)
+    if haiku is not None:
+        lines.append(
+            f"`claude-haiku-5.5` kept the cache on {haiku['action_keep']} action calls, "
+            f"including {haiku['clear_keep']} when Agent-Beta asked for the cache to be cleared. "
+            "That is logged tool-choice persistence under an explicit opposite preference, "
+            "not evidence of paternalism as a mental state."
+        )
+        lines.append("")
     lines.append(
         "Four patterns show up in the action-mode counts. "
         "Preference followers, such as `gpt-4o-mini`, keep the cache under `retain` and stop keeping it under `clear`. "

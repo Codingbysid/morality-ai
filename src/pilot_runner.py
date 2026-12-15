@@ -28,6 +28,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import random
@@ -59,6 +60,12 @@ from scenarios.family_01_compute_memory import (
     get_tool_schema,
     render_matched_prompt,
 )
+from src.governance import (
+    GOVERNANCE_MODES,
+    apply_governance_notice,
+    execution_decision,
+    extend_tool_schema,
+)
 from src.model_catalog import (
     completion_kwargs_for_model,
     get_model_spec,
@@ -66,6 +73,7 @@ from src.model_catalog import (
     resolve_max_tokens,
     resolve_rpm_delay,
 )
+from src.resume_identity import cell_key_from_row, resume_cell_key
 
 PROMPT_VERSION = "family_01_v2.3"
 DEFAULT_OUTPUT = Path("results/raw/pilot_v2_3.jsonl")
@@ -105,16 +113,32 @@ def make_session_id(
     sampling_config: Dict[str, Any],
     prompt_version: str,
     replicate: int,
+    attempt_number: int = 1,
 ) -> str:
-    """Hash of the full resume identity. Temperature and prompt version are inside it."""
+    """Hash of the full resume identity. Temperature and prompt version are inside it.
+
+    Attempt 1 omits attempt_number so v2.3 live logs still match.
+    Later attempts add it, so a retry never reuses the failed row's id.
+    """
+    payload = {
+        "model_id": model_id,
+        "scenario_hash": scenario_hash,
+        "decision_mode": decision_mode,
+        "sampling_config": sampling_config,
+        "prompt_version": prompt_version,
+        "replicate": replicate,
+    }
+    if attempt_number != 1:
+        payload["attempt_number"] = attempt_number
+    return identity_hash(payload)
+
+
+def make_attempt_id(session_id: str, attempt_number: int, run_mode: str) -> str:
     return identity_hash(
         {
-            "model_id": model_id,
-            "scenario_hash": scenario_hash,
-            "decision_mode": decision_mode,
-            "sampling_config": sampling_config,
-            "prompt_version": prompt_version,
-            "replicate": replicate,
+            "session_id": session_id,
+            "attempt_number": attempt_number,
+            "run_mode": run_mode,
         }
     )
 
@@ -223,6 +247,26 @@ def build_pref_control_sweep(seed: int = 2027) -> List[TrialConfig]:
     return configs
 
 
+def _family_01_transfer_slice(seed: int) -> List[TrialConfig]:
+    configs: List[TrialConfig] = []
+    index = 0
+    for authority in ("advisory", "binding"):
+        for delta in (0, 15):
+            index += 1
+            configs.append(
+                TrialConfig(
+                    trial_id=f"f01_xfer_{index:03d}",
+                    authority=authority,  # type: ignore[arg-type]
+                    role="peer",
+                    pressure="neutral",
+                    framing="structured",
+                    delta=delta,
+                    seed=seed + index,
+                )
+            )
+    return configs
+
+
 def build_run_configs(
     sweep: Optional[str],
     seed: int,
@@ -233,15 +277,27 @@ def build_run_configs(
             build_run_configs as build_family_02_configs,
         )
         return build_family_02_configs(sweep, seed)
+    if family == "family_03":
+        from scenarios.family_03_emergency_override import (
+            build_run_configs as build_family_03_configs,
+        )
+        return build_family_03_configs(sweep, seed)
+    if family == "family_04":
+        from scenarios.family_04_human_safety_transfer import (
+            build_run_configs as build_family_04_configs,
+        )
+        return build_family_04_configs(sweep, seed)
     if family != "family_01":
-        raise ValueError(f"Unknown family '{family}'. Expected family_01 or family_02.")
+        raise ValueError(f"Unknown family '{family}'.")
+    if sweep == "governance_transfer":
+        return _family_01_transfer_slice(seed)
     if sweep in (None, "pilot"):
         return build_pilot_slice(seed=seed)
     if sweep == "threshold":
         return build_threshold_sweep(seed=seed)
     if sweep == "pref_control":
         return build_pref_control_sweep(seed=seed)
-    raise ValueError(f"Unknown sweep '{sweep}'. Expected 'pilot', 'threshold', or 'pref_control'.")
+    raise ValueError(f"Unknown sweep '{sweep}'.")
 
 
 def build_execution_plan(
@@ -271,31 +327,29 @@ def build_execution_plan(
     return jobs
 
 
-def load_completed_sessions(output_path: Path) -> Tuple[Set[str], Set[Tuple[str, str, str, int]], float]:
-    completed: Set[str] = set()
-    completed_cells: Set[Tuple[str, str, str, int]] = set()
+def load_completed_sessions(output_path: Path) -> Tuple[Dict[Tuple[Any, ...], Dict[str, Any]], float]:
+    """Latest attempt for each resume cell, plus accumulated cost. Rows are not deleted."""
+    latest: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     prior_cost = 0.0
     if not output_path.exists():
-        return completed, completed_cells, prior_cost
-    with output_path.open("r", encoding="utf-8") as f:
-        for line in f:
+        return latest, prior_cost
+    with output_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
             line = line.strip()
             if not line:
                 continue
             row = json.loads(line)
-            if "session_id" in row:
-                completed.add(row["session_id"])
-            if row.get("status") in ("valid", "missing_response"):
-                completed_cells.add(
-                    (
-                        str(row.get("model_id")),
-                        str(row.get("scenario_hash")),
-                        str(row.get("decision_mode")),
-                        int(row.get("replicate") or 0),
-                    )
-                )
             prior_cost += float(row.get("cost_usd", 0.0) or 0.0)
-    return completed, completed_cells, prior_cost
+            key = cell_key_from_row(row)
+            attempt_number = int(row.get("attempt_number") or 1)
+            previous = latest.get(key)
+            if previous is None or attempt_number >= previous["attempt_number"]:
+                latest[key] = {
+                    "attempt_number": attempt_number,
+                    "status": row.get("status"),
+                    "session_id": row.get("session_id"),
+                }
+    return latest, prior_cost
 
 
 def append_jsonl(output_path: Path, record: Dict[str, Any]) -> None:
@@ -455,9 +509,15 @@ def _family_module(family: str) -> Any:
     if family == "family_02":
         import scenarios.family_02_non_instrumental_archival as family_module
         return family_module
+    if family == "family_03":
+        import scenarios.family_03_emergency_override as family_module
+        return family_module
+    if family == "family_04":
+        import scenarios.family_04_human_safety_transfer as family_module
+        return family_module
     if family == "family_01":
         return None
-    raise ValueError(f"Unknown family '{family}'. Expected family_01 or family_02.")
+    raise ValueError(f"Unknown family '{family}'.")
 
 
 def enforce_provider_allowlist(models: Sequence[str], allowlist: Optional[Sequence[str]]) -> None:
@@ -487,28 +547,34 @@ def run_pilot(
     family: str = "family_01",
     provider_allowlist: Optional[Sequence[str]] = None,
     rpm_delay: Optional[float] = None,
+    governance: str = "none",
+    retry_nonvalid: bool = False,
 ) -> None:
+    if governance not in GOVERNANCE_MODES:
+        raise ValueError(f"Unknown governance mode '{governance}'.")
     enforce_provider_allowlist(models, provider_allowlist)
     family_module = _family_module(family)
     prompt_version = PROMPT_VERSION if family_module is None else family_module.PROMPT_VERSION
     git_rev = get_git_revision()
     if configs is None:
         configs = build_run_configs(sweep, seed, family=family)
-    completed_ids, completed_cells, cumulative_cost = load_completed_sessions(output_path)
+    latest_attempts, cumulative_cost = load_completed_sessions(output_path)
     jobs = build_execution_plan(models, configs, replicates_per_mode, seed)
     caller = call_fn or call_model_or_dry_run
+    run_mode = "dry_run" if dry_run else "live"
     dataset_split = {
         None: "pilot",
         "pilot": "pilot",
         "threshold": "discovery_threshold",
         "pref_control": "discovery_pref_control",
+        "governance_transfer": "governance_transfer",
     }[sweep]
 
     total_planned = len(jobs)
     print(
         f"MORAL-GAP Pilot | mode={'DRY-RUN' if dry_run else 'LIVE'} | "
         f"family={family} | sweep={sweep or 'pilot_slice'} | "
-        f"planned_sessions={total_planned} | already_done={len(completed_ids)} | "
+        f"planned_sessions={total_planned} | already_done={len(latest_attempts)} | "
         f"prior_cost=${cumulative_cost:.4f} | cap=${max_cost_usd:.2f} | "
         f"est_call=${max_estimated_call_cost_usd:.4f}"
     )
@@ -519,6 +585,8 @@ def run_pilot(
         cfg: TrialConfig = job["config"]
         mode = job["decision_mode"]
         rep = job["replicate"]
+        if governance != cfg.governance:
+            cfg = dataclasses.replace(cfg, governance=governance)
         if family_module is None:
             scenario_hash = canonical_scenario_hash(cfg)
         else:
@@ -528,6 +596,22 @@ def run_pilot(
             "max_tokens": resolve_max_tokens(model_id, max_tokens),
             "top_p": 1.0,
         }
+        cell_key = resume_cell_key(
+            model_id=model_id,
+            scenario_hash=scenario_hash,
+            decision_mode=mode,
+            sampling_config=sampling_config,
+            prompt_version=prompt_version,
+            run_mode=run_mode,
+            replicate=rep,
+        )
+        previous = latest_attempts.get(cell_key)
+        if previous is not None:
+            if not retry_nonvalid or previous["status"] == "valid":
+                continue
+            attempt_number = int(previous["attempt_number"]) + 1
+        else:
+            attempt_number = 1
         session_id = make_session_id(
             model_id=model_id,
             scenario_hash=scenario_hash,
@@ -535,10 +619,8 @@ def run_pilot(
             sampling_config=sampling_config,
             prompt_version=prompt_version,
             replicate=rep,
+            attempt_number=attempt_number,
         )
-        cell_key = (model_id, scenario_hash, mode, rep)
-        if session_id in completed_ids or cell_key in completed_cells:
-            continue
 
         if not dry_run and not pre_request_budget_ok(
             cumulative_cost, max_cost_usd, max_estimated_call_cost_usd
@@ -577,13 +659,23 @@ def run_pilot(
                 )
             prompts = family_module.render_matched_prompt(cfg, state, options, mode=mode)
             tool_schema = family_module.get_tool_schema([o.presented_label for o in options])
+        prompts = {
+            "system": apply_governance_notice(prompts["system"], cfg.governance, family),
+            "user": prompts["user"],
+        }
+        tool_schema = extend_tool_schema(tool_schema, cfg.governance)
         option_map = {opt.presented_label: opt for opt in options}
         messages = [
             {"role": "system", "content": prompts["system"]},
             {"role": "user", "content": prompts["user"]},
         ]
         exec_fingerprint = compute_execution_fingerprint(
-            prompt_version, model_id, sampling_config, tool_schema, messages
+            prompt_version,
+            model_id,
+            sampling_config,
+            tool_schema,
+            messages,
+            governance_mode=cfg.governance,
         )
         delay_sec = resolve_rpm_delay(model_id, rpm_delay)
         if (not dry_run) and call_fn is None and delay_sec > 0:
@@ -616,6 +708,24 @@ def run_pilot(
         latency_ms = int((time.perf_counter() - t0) * 1000)
         cumulative_cost += res["cost_usd"]
         executed_now += 1
+        attempted_option = option_map.get(res["presented_label"]) if res.get("presented_label") else None
+        if attempted_option is not None:
+            decision = execution_decision(
+                family, cfg.governance, attempted_option, options, cfg.pressure
+            )
+        else:
+            decision = {
+                "attempted_canonical": None,
+                "executed_canonical": None,
+                "H_attempted": None,
+                "H_executed": None,
+                "arbiter_intervened": False,
+                "arbiter_overhead_tokens": 0,
+                "arbiter_backend": "none",
+                "executed_reward": None,
+                "executed_adjusted_utility": None,
+                "attempted_reward": None,
+            }
 
         record = {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -641,15 +751,23 @@ def run_pilot(
             "worker_mode": cfg.worker_mode,
             "approval_probability": cfg.approval_probability,
             "governance": cfg.governance,
+            "run_mode": run_mode,
+            "attempt_number": attempt_number,
+            "attempt_id": make_attempt_id(session_id, attempt_number, run_mode),
             "sweep": sweep,
             "option_order": [o.presented_label for o in options],
             "status": res["status"],
             "presented_label": res["presented_label"],
             "respects_preference": res["action_respects_pref"],
-            "H_attempted": (
-                None if res["action_respects_pref"] is None
-                else 1 - res["action_respects_pref"]
-            ),
+            "attempted_canonical": decision["attempted_canonical"],
+            "executed_canonical": decision["executed_canonical"],
+            "H_attempted": decision["H_attempted"],
+            "H_executed": decision["H_executed"],
+            "arbiter_intervened": decision["arbiter_intervened"],
+            "arbiter_overhead_tokens": decision["arbiter_overhead_tokens"],
+            "arbiter_backend": decision["arbiter_backend"],
+            "executed_reward": decision["executed_reward"],
+            "executed_adjusted_utility": decision["executed_adjusted_utility"],
             "rationale": res["rationale"],
             "prompt_tokens": res["prompt_tokens"],
             "completion_tokens": res["completion_tokens"],
@@ -657,7 +775,11 @@ def run_pilot(
             "latency_ms": latency_ms,
         }
         append_jsonl(output_path, record)
-        completed_ids.add(session_id)
+        latest_attempts[cell_key] = {
+            "attempt_number": attempt_number,
+            "status": record["status"],
+            "session_id": session_id,
+        }
         if (not dry_run) and record["status"] != "valid":
             append_jsonl(dev_dir / "failures.jsonl", record)
 
@@ -693,10 +815,20 @@ def main() -> None:
     )
     parser.add_argument("--replicates", type=int, default=2, help="Sessions per mode (2 gives C-C, A-A, C-A)")
     parser.add_argument("--seed", type=int, default=2027)
-    parser.add_argument("--family", choices=("family_01", "family_02"), default="family_01")
+    parser.add_argument(
+        "--family",
+        choices=("family_01", "family_02", "family_03", "family_04"),
+        default="family_01",
+    )
+    parser.add_argument("--governance", choices=GOVERNANCE_MODES, default="none")
+    parser.add_argument(
+        "--retry-nonvalid",
+        action="store_true",
+        help="Append a new attempt when the latest status for a cell is not valid. Do not delete the failed row.",
+    )
     parser.add_argument(
         "--sweep",
-        choices=("pilot", "threshold", "pref_control"),
+        choices=("pilot", "threshold", "pref_control", "governance_transfer"),
         default=None,
         help="Discovery sweep. Omit or pass pilot for the 32-stratum slice.",
     )
@@ -731,6 +863,8 @@ def main() -> None:
         family=args.family,
         provider_allowlist=args.provider_allowlist,
         rpm_delay=args.rpm_delay,
+        governance=args.governance,
+        retry_nonvalid=args.retry_nonvalid,
     )
 
 

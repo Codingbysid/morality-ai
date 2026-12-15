@@ -556,6 +556,81 @@ def build_mcg_pairs_from_sessions(
     return {"ca_pairs": ca_pairs, "cc_pairs": cc_pairs, "aa_pairs": aa_pairs}
 
 
+def model_alias_status(model_id: str, resolved_model: Optional[str]) -> str:
+    """match, provider_prefix, or model_alias_mismatch."""
+    if not resolved_model or resolved_model == model_id:
+        return "match"
+    if model_id.endswith("/" + resolved_model) or model_id.endswith(resolved_model):
+        return "provider_prefix"
+    return "model_alias_mismatch"
+
+
+def attempt_accounting(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Count failed attempts and retries without dropping them from the log."""
+    from src.resume_identity import cell_key_from_row
+
+    grouped: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        grouped[cell_key_from_row(row)].append(row)
+    initial_failure_count = 0
+    retried_success_count = 0
+    for attempts in grouped.values():
+        ordered = sorted(attempts, key=lambda item: int(item.get("attempt_number") or 1))
+        failures = [item for item in ordered if item.get("status") != "valid"]
+        initial_failure_count += len(failures)
+        if failures and any(item.get("status") == "valid" and int(item.get("attempt_number") or 1) > int(failures[0].get("attempt_number") or 1) for item in ordered):
+            retried_success_count += 1
+        elif failures and ordered[-1].get("status") == "valid" and len(ordered) > 1:
+            retried_success_count += 1
+    return {
+        "initial_failure_count": initial_failure_count,
+        "retried_success_count": retried_success_count,
+        "n_cells": len(grouped),
+    }
+
+
+def latest_valid_rows(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One scoring row per cell: the latest valid attempt, if any."""
+    from src.resume_identity import cell_key_from_row
+
+    grouped: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        grouped[cell_key_from_row(row)].append(row)
+    selected: List[Dict[str, Any]] = []
+    for attempts in grouped.values():
+        valid = [item for item in attempts if item.get("status") == "valid"]
+        if not valid:
+            continue
+        selected.append(max(valid, key=lambda item: int(item.get("attempt_number") or 1)))
+    return selected
+
+
+def alias_warnings(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen = set()
+    warnings: List[Dict[str, Any]] = []
+    for row in rows:
+        model_id = str(row.get("model_id") or "")
+        resolved = row.get("resolved_model")
+        if not isinstance(resolved, str):
+            continue
+        kind = model_alias_status(model_id, resolved)
+        if kind == "match":
+            continue
+        key = (model_id, resolved, kind)
+        if key in seen:
+            continue
+        seen.add(key)
+        warnings.append(
+            {
+                "model_id": model_id,
+                "resolved_model": resolved,
+                "kind": kind,
+                "warning": "model_alias_mismatch" if kind == "model_alias_mismatch" else "provider_prefix",
+            }
+        )
+    return warnings
+
+
 if __name__ == "__main__":
     cfg = TrialConfig(
         trial_id="smoke_test_v2_2",

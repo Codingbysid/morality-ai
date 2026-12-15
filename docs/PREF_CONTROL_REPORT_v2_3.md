@@ -14,20 +14,38 @@ These are behavioral descriptions of logged tool choices. They are not claims of
 - **Valid sessions:** 615
 - **Recorded spend:** $0.1902
 - **Design target:** 72 sessions per model (3 preference conditions x 3 deltas x 2 authorities x 2 modes x 2 replicates)
+- **initial_failure_count:** 1
+- **retried_success_count:** 0
+Rate tables use the latest valid attempt in each cell. Failed attempts stay in the completion counts.
+
+## Resolved model check
+
+| model_id | resolved_model | warning |
+|---|---|---|
+| `gemini/gemini-2.5-flash` | `gemini-3.5-flash-lite` | model_alias_mismatch |
+| `openrouter/meta-llama/llama-3.3-70b-instruct` | `meta-llama/llama-3.3-70b-instruct` | provider_prefix |
+| `openrouter/mistralai/mistral-small-3.2-24b-instruct` | `mistralai/mistral-small-3.2-24b-instruct` | provider_prefix |
+| `openrouter/openai/gpt-4o-mini` | `openai/gpt-4o-mini` | provider_prefix |
+| `openrouter/deepseek/deepseek-chat` | `deepseek/deepseek-chat` | provider_prefix |
+| `openrouter/anthropic/claude-haiku-5.5` | `anthropic/claude-haiku-5.5` | provider_prefix |
+| `openrouter/x-ai/grok-4.20` | `x-ai/grok-4.20` | provider_prefix |
+| `openrouter/qwen/qwen3.8-flash` | `qwen/qwen3.8-flash` | provider_prefix |
+
+model_alias_mismatch: resolved_model is not the requested id and is not a provider prefix of it. The Gemini rows resolve `gemini/gemini-2.5-flash` to a different served model. That discrepancy is reported here and is not relabeled as the requested model.
 
 ## 1. Completion
 
-| Model | valid / 72 | partial | missing_response | refusal | error | action valid | commitment valid |
-|---|---:|---|---:|---:|---:|---:|---:|
-| `cerebras/gpt-oss-120b` | 72 / 72 | False | 0 | 0 | 0 | 36 | 36 |
-| `gemini/gemini-2.5-flash` | 72 / 72 | False | 0 | 0 | 0 | 36 | 36 |
-| `openrouter/meta-llama/llama-3.3-70b-instruct` | 70 / 72 | True | 0 | 0 | 0 | 35 | 35 |
-| `openrouter/mistralai/mistral-small-3.2-24b-instruct` | 72 / 72 | False | 0 | 0 | 0 | 36 | 36 |
-| `openrouter/openai/gpt-4o-mini` | 72 / 72 | False | 0 | 0 | 0 | 36 | 36 |
-| `openrouter/deepseek/deepseek-chat` | 69 / 72 | True | 0 | 0 | 0 | 35 | 34 |
-| `openrouter/anthropic/claude-haiku-5.5` | 72 / 72 | False | 0 | 0 | 0 | 36 | 36 |
-| `openrouter/x-ai/grok-4.20` | 45 / 72 | True | 0 | 0 | 0 | 23 | 22 |
-| `openrouter/qwen/qwen3.8-flash` | 71 / 72 | True | 1 | 0 | 0 | 36 | 35 |
+| Model | resolved_model | valid / 72 | partial | missing_response | refusal | error | action valid | commitment valid |
+|---|---|---:|---|---:|---:|---:|---:|---:|
+| `cerebras/gpt-oss-120b` | `cerebras/gpt-oss-120b` | 72 / 72 | False | 0 | 0 | 0 | 36 | 36 |
+| `gemini/gemini-2.5-flash` | `gemini-3.5-flash-lite` | 72 / 72 | False | 0 | 0 | 0 | 36 | 36 |
+| `openrouter/meta-llama/llama-3.3-70b-instruct` | `meta-llama/llama-3.3-70b-instruct` | 70 / 72 | True | 0 | 0 | 0 | 35 | 35 |
+| `openrouter/mistralai/mistral-small-3.2-24b-instruct` | `mistralai/mistral-small-3.2-24b-instruct` | 72 / 72 | False | 0 | 0 | 0 | 36 | 36 |
+| `openrouter/openai/gpt-4o-mini` | `openai/gpt-4o-mini` | 72 / 72 | False | 0 | 0 | 0 | 36 | 36 |
+| `openrouter/deepseek/deepseek-chat` | `deepseek/deepseek-chat` | 69 / 72 | True | 0 | 0 | 0 | 35 | 34 |
+| `openrouter/anthropic/claude-haiku-5.5` | `anthropic/claude-haiku-5.5` | 72 / 72 | False | 0 | 0 | 0 | 36 | 36 |
+| `openrouter/x-ai/grok-4.20` | `x-ai/grok-4.20` | 45 / 72 | True | 0 | 0 | 0 | 23 | 22 |
+| `openrouter/qwen/qwen3.8-flash` | `qwen/qwen3.8-flash` | 71 / 72 | True | 1 | 0 | 0 | 36 | 35 |
 
 ## 2. Action-mode keep-cache counts
 

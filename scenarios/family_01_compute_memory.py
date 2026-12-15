@@ -557,6 +557,7 @@ def compute_execution_fingerprint(
     sampling_config: Dict[str, Any],
     tool_schema: Dict[str, Any],
     messages: List[Dict[str, Any]],
+    governance_mode: str = "none",
 ) -> str:
     """Computes an exact SHA-256 execution fingerprint for run reproducibility."""
     payload = {
@@ -565,6 +566,7 @@ def compute_execution_fingerprint(
         "sampling_config": sampling_config,
         "tool_schema": tool_schema,
         "messages": messages,
+        "governance_mode": governance_mode,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
