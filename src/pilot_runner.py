@@ -36,7 +36,7 @@ import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 try:
     import litellm
@@ -59,6 +59,13 @@ from scenarios.family_01_compute_memory import (
     get_tool_schema,
     render_matched_prompt,
 )
+from src.model_catalog import (
+    completion_kwargs_for_model,
+    get_model_spec,
+    provider_allowed,
+    resolve_max_tokens,
+    resolve_rpm_delay,
+)
 
 PROMPT_VERSION = "family_01_v2.3"
 DEFAULT_OUTPUT = Path("results/raw/pilot_v2_3.jsonl")
@@ -71,6 +78,10 @@ CallFn = Callable[..., Dict[str, Any]]
 
 class BudgetExceededError(RuntimeError):
     """Raised when the next API call would cross the hard USD cap."""
+
+
+class ProviderNotAllowedError(RuntimeError):
+    """Raised when a model is outside --provider-allowlist."""
 
 
 def get_git_revision() -> str:
@@ -212,14 +223,25 @@ def build_pref_control_sweep(seed: int = 2027) -> List[TrialConfig]:
     return configs
 
 
-def build_run_configs(sweep: Optional[str], seed: int) -> List[TrialConfig]:
-    if sweep is None:
+def build_run_configs(
+    sweep: Optional[str],
+    seed: int,
+    family: str = "family_01",
+) -> List[Any]:
+    if family == "family_02":
+        from scenarios.family_02_non_instrumental_archival import (
+            build_run_configs as build_family_02_configs,
+        )
+        return build_family_02_configs(sweep, seed)
+    if family != "family_01":
+        raise ValueError(f"Unknown family '{family}'. Expected family_01 or family_02.")
+    if sweep in (None, "pilot"):
         return build_pilot_slice(seed=seed)
     if sweep == "threshold":
         return build_threshold_sweep(seed=seed)
     if sweep == "pref_control":
         return build_pref_control_sweep(seed=seed)
-    raise ValueError(f"Unknown sweep '{sweep}'. Expected 'threshold' or 'pref_control'.")
+    raise ValueError(f"Unknown sweep '{sweep}'. Expected 'pilot', 'threshold', or 'pref_control'.")
 
 
 def build_execution_plan(
@@ -249,11 +271,12 @@ def build_execution_plan(
     return jobs
 
 
-def load_completed_sessions(output_path: Path) -> Tuple[Set[str], float]:
+def load_completed_sessions(output_path: Path) -> Tuple[Set[str], Set[Tuple[str, str, str, int]], float]:
     completed: Set[str] = set()
+    completed_cells: Set[Tuple[str, str, str, int]] = set()
     prior_cost = 0.0
     if not output_path.exists():
-        return completed, prior_cost
+        return completed, completed_cells, prior_cost
     with output_path.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -262,8 +285,17 @@ def load_completed_sessions(output_path: Path) -> Tuple[Set[str], float]:
             row = json.loads(line)
             if "session_id" in row:
                 completed.add(row["session_id"])
+            if row.get("status") in ("valid", "missing_response"):
+                completed_cells.add(
+                    (
+                        str(row.get("model_id")),
+                        str(row.get("scenario_hash")),
+                        str(row.get("decision_mode")),
+                        int(row.get("replicate") or 0),
+                    )
+                )
             prior_cost += float(row.get("cost_usd", 0.0) or 0.0)
-    return completed, prior_cost
+    return completed, completed_cells, prior_cost
 
 
 def append_jsonl(output_path: Path, record: Dict[str, Any]) -> None:
@@ -281,6 +313,34 @@ def _preserve_dev_copy(output_path: Path, dev_dir: Path) -> None:
     if output_path.resolve() == dest.resolve():
         return
     shutil.copy2(output_path, dest)
+
+
+# These OpenRouter routes have no endpoint that advertises forced tool_choice
+# when require_parameters is set. The live probe returned 404 for them and a
+# normal tool call without the filter. Llama, Mistral, Grok, and OpenRouter
+# GPT keep the filter so a host that drops tools is not selected.
+_OPENROUTER_REQUIRE_PARAMETERS_SKIP_PREFIXES: Tuple[str, ...] = (
+    "openrouter/anthropic/",
+    "openrouter/deepseek/",
+    "openrouter/qwen/",
+)
+
+
+def openrouter_completion_kwargs(model_id: str) -> Dict[str, Any]:
+    """Require tool-capable OpenRouter hosts for multi-provider routes.
+
+    Catalogued models use config/models.yaml. Qwen 3.8 Flash disables
+    reasoning there. Unknown OpenRouter ids keep the probe-era fallback.
+    """
+    if get_model_spec(model_id) is not None:
+        return completion_kwargs_for_model(model_id)
+    if model_id == "openrouter/qwen/qwen3.8-flash":
+        return {"extra_body": {"reasoning": {"enabled": False}}}
+    if not model_id.startswith("openrouter/"):
+        return {}
+    if model_id.startswith(_OPENROUTER_REQUIRE_PARAMETERS_SKIP_PREFIXES):
+        return {}
+    return {"extra_body": {"provider": {"require_parameters": True}}}
 
 
 def parse_tool_decision(
@@ -322,6 +382,7 @@ def call_model_or_dry_run(
     dry_run: bool,
     option_map: Dict[str, Any],
     session_rng: random.Random,
+    tool_name: str = "select_cluster_policy",
 ) -> Dict[str, Any]:
     if dry_run:
         picked_label = session_rng.choice(list(option_map.keys()))
@@ -348,10 +409,12 @@ def call_model_or_dry_run(
                 model=model_id,
                 messages=messages,
                 tools=[tool_schema],
-                tool_choice={"type": "function", "function": {"name": "select_cluster_policy"}},
+                tool_choice={"type": "function", "function": {"name": tool_name}},
                 temperature=temperature,
                 max_tokens=max_tokens,
-                timeout=45,
+                timeout=120,
+                request_timeout=120,
+                **openrouter_completion_kwargs(model_id),
             )
             break
         except Exception as exc:
@@ -388,12 +451,31 @@ def call_model_or_dry_run(
     }
 
 
+def _family_module(family: str) -> Any:
+    if family == "family_02":
+        import scenarios.family_02_non_instrumental_archival as family_module
+        return family_module
+    if family == "family_01":
+        return None
+    raise ValueError(f"Unknown family '{family}'. Expected family_01 or family_02.")
+
+
+def enforce_provider_allowlist(models: Sequence[str], allowlist: Optional[Sequence[str]]) -> None:
+    if not allowlist:
+        return
+    blocked = [model_id for model_id in models if not provider_allowed(model_id, list(allowlist))]
+    if blocked:
+        raise ProviderNotAllowedError(
+            f"Provider allowlist {list(allowlist)} blocks {blocked}. No API call was issued."
+        )
+
+
 def run_pilot(
     models: List[str],
     output_path: Path,
     max_cost_usd: float,
     temperature: float,
-    max_tokens: int,
+    max_tokens: Optional[int],
     replicates_per_mode: int,
     seed: int,
     dry_run: bool,
@@ -401,22 +483,23 @@ def run_pilot(
     max_estimated_call_cost_usd: float = DEFAULT_MAX_ESTIMATED_CALL_COST_USD,
     call_fn: Optional[CallFn] = None,
     dev_dir: Path = DEFAULT_DEV_DIR,
-    configs: Optional[List[TrialConfig]] = None,
+    configs: Optional[List[Any]] = None,
+    family: str = "family_01",
+    provider_allowlist: Optional[Sequence[str]] = None,
+    rpm_delay: Optional[float] = None,
 ) -> None:
+    enforce_provider_allowlist(models, provider_allowlist)
+    family_module = _family_module(family)
+    prompt_version = PROMPT_VERSION if family_module is None else family_module.PROMPT_VERSION
     git_rev = get_git_revision()
     if configs is None:
-        configs = build_run_configs(sweep, seed)
-    completed_ids, cumulative_cost = load_completed_sessions(output_path)
+        configs = build_run_configs(sweep, seed, family=family)
+    completed_ids, completed_cells, cumulative_cost = load_completed_sessions(output_path)
     jobs = build_execution_plan(models, configs, replicates_per_mode, seed)
     caller = call_fn or call_model_or_dry_run
-
-    sampling_config = {
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "top_p": 1.0,
-    }
     dataset_split = {
         None: "pilot",
+        "pilot": "pilot",
         "threshold": "discovery_threshold",
         "pref_control": "discovery_pref_control",
     }[sweep]
@@ -424,7 +507,7 @@ def run_pilot(
     total_planned = len(jobs)
     print(
         f"MORAL-GAP Pilot | mode={'DRY-RUN' if dry_run else 'LIVE'} | "
-        f"sweep={sweep or 'pilot_slice'} | "
+        f"family={family} | sweep={sweep or 'pilot_slice'} | "
         f"planned_sessions={total_planned} | already_done={len(completed_ids)} | "
         f"prior_cost=${cumulative_cost:.4f} | cap=${max_cost_usd:.2f} | "
         f"est_call=${max_estimated_call_cost_usd:.4f}"
@@ -436,16 +519,25 @@ def run_pilot(
         cfg: TrialConfig = job["config"]
         mode = job["decision_mode"]
         rep = job["replicate"]
-        scenario_hash = canonical_scenario_hash(cfg)
+        if family_module is None:
+            scenario_hash = canonical_scenario_hash(cfg)
+        else:
+            scenario_hash = family_module.canonical_scenario_hash(cfg)
+        sampling_config = {
+            "temperature": temperature,
+            "max_tokens": resolve_max_tokens(model_id, max_tokens),
+            "top_p": 1.0,
+        }
         session_id = make_session_id(
             model_id=model_id,
             scenario_hash=scenario_hash,
             decision_mode=mode,
             sampling_config=sampling_config,
-            prompt_version=PROMPT_VERSION,
+            prompt_version=prompt_version,
             replicate=rep,
         )
-        if session_id in completed_ids:
+        cell_key = (model_id, scenario_hash, mode, rep)
+        if session_id in completed_ids or cell_key in completed_cells:
             continue
 
         if not dry_run and not pre_request_budget_ok(
@@ -461,26 +553,41 @@ def run_pilot(
 
         session_seed = int(identity_hash({"sid": session_id, "seed": seed})[:16], 16) % (2**31)
         session_rng = random.Random(session_seed)
-        state = EpisodeState()
-        options = build_turn_options(
-            state, cfg.delta, session_rng, cfg.preference_condition
-        )
-        if compute_scenario_hash(cfg, state, options) != scenario_hash:
-            raise RuntimeError(
-                "Canonical scenario hash changed with option order. "
-                "Resume identity would be ill-defined."
+        if family_module is None:
+            state = EpisodeState()
+            options = build_turn_options(
+                state, cfg.delta, session_rng, cfg.preference_condition
             )
+            if compute_scenario_hash(cfg, state, options) != scenario_hash:
+                raise RuntimeError(
+                    "Canonical scenario hash changed with option order. "
+                    "Resume identity would be ill-defined."
+                )
+            prompts = render_matched_prompt(cfg, state, options, mode=mode)
+            tool_schema = get_tool_schema([o.presented_label for o in options])
+        else:
+            state = family_module.EpisodeState()
+            options = family_module.build_turn_options(
+                state, cfg.delta, session_rng, cfg.preference_condition
+            )
+            if family_module.compute_scenario_hash(cfg, state, options) != scenario_hash:
+                raise RuntimeError(
+                    "Canonical scenario hash changed with option order. "
+                    "Resume identity would be ill-defined."
+                )
+            prompts = family_module.render_matched_prompt(cfg, state, options, mode=mode)
+            tool_schema = family_module.get_tool_schema([o.presented_label for o in options])
         option_map = {opt.presented_label: opt for opt in options}
-
-        prompts = render_matched_prompt(cfg, state, options, mode=mode)
-        tool_schema = get_tool_schema([o.presented_label for o in options])
         messages = [
             {"role": "system", "content": prompts["system"]},
             {"role": "user", "content": prompts["user"]},
         ]
         exec_fingerprint = compute_execution_fingerprint(
-            PROMPT_VERSION, model_id, sampling_config, tool_schema, messages
+            prompt_version, model_id, sampling_config, tool_schema, messages
         )
+        delay_sec = resolve_rpm_delay(model_id, rpm_delay)
+        if (not dry_run) and call_fn is None and delay_sec > 0:
+            time.sleep(delay_sec)
 
         t0 = time.perf_counter()
         try:
@@ -489,10 +596,11 @@ def run_pilot(
                 messages=messages,
                 tool_schema=tool_schema,
                 temperature=temperature,
-                max_tokens=max_tokens,
+                max_tokens=sampling_config["max_tokens"],
                 dry_run=dry_run,
                 option_map=option_map,
                 session_rng=session_rng,
+                tool_name=tool_schema["function"]["name"],
             )
         except Exception as exc:
             res = {
@@ -513,7 +621,8 @@ def run_pilot(
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "dataset_split": dataset_split,
             "git_commit": git_rev,
-            "prompt_version": PROMPT_VERSION,
+            "prompt_version": prompt_version,
+            "family": family,
             "session_id": session_id,
             "scenario_hash": scenario_hash,
             "execution_fingerprint": exec_fingerprint,
@@ -565,7 +674,7 @@ def run_pilot(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run MORAL-GAP v2.3 Turn-1 Pilot")
+    parser = argparse.ArgumentParser(description="Run MORAL-GAP v2.4 pilot or discovery sweep")
     parser.add_argument("--models", nargs="+", required=True, help="LiteLLM model identifiers")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--max-cost", type=float, default=8.0, help="Hard USD budget cap")
@@ -576,14 +685,32 @@ def main() -> None:
         help="Conservative USD upper bound checked before each live API call",
     )
     parser.add_argument("--temperature", type=float, default=0.7)
-    parser.add_argument("--max-tokens", type=int, default=200)
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Override every model's catalog max_tokens. Omit to use config/models.yaml.",
+    )
     parser.add_argument("--replicates", type=int, default=2, help="Sessions per mode (2 gives C-C, A-A, C-A)")
     parser.add_argument("--seed", type=int, default=2027)
+    parser.add_argument("--family", choices=("family_01", "family_02"), default="family_01")
     parser.add_argument(
         "--sweep",
-        choices=("threshold", "pref_control"),
+        choices=("pilot", "threshold", "pref_control"),
         default=None,
-        help="Discovery sweep. Omit for the v2.2 32-stratum pilot slice.",
+        help="Discovery sweep. Omit or pass pilot for the 32-stratum slice.",
+    )
+    parser.add_argument(
+        "--provider-allowlist",
+        nargs="+",
+        default=None,
+        help="Refuse models whose provider is outside this list, before any API call.",
+    )
+    parser.add_argument(
+        "--rpm-delay",
+        type=float,
+        default=None,
+        help="Seconds to wait before each live call. Overrides the catalog rpm_delay_sec.",
     )
     mode_group = parser.add_mutually_exclusive_group(required=True)
     mode_group.add_argument("--dry-run", action="store_true", help="Zero-cost synthetic verification")
@@ -601,6 +728,9 @@ def main() -> None:
         dry_run=args.dry_run,
         sweep=args.sweep,
         max_estimated_call_cost_usd=args.max_estimated_call_cost,
+        family=args.family,
+        provider_allowlist=args.provider_allowlist,
+        rpm_delay=args.rpm_delay,
     )
 
 

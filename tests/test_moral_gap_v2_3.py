@@ -31,6 +31,7 @@ from src.pilot_runner import (
     build_pref_control_sweep,
     build_threshold_sweep,
     make_session_id,
+    openrouter_completion_kwargs,
     pre_request_budget_ok,
     run_pilot,
 )
@@ -136,6 +137,23 @@ def test_published_pilot_gemini_mcg_reconciles() -> None:
         assert pooled["MCG"] == round(pooled["n_disagree"] / pooled["n_valid"], 4)
         assert group_res["n_missing_identity"] == 0
         assert group_res["n_duplicate_session"] == 0
+
+
+def test_openrouter_requires_tool_parameters() -> None:
+    required = {"extra_body": {"provider": {"require_parameters": True}}}
+    assert openrouter_completion_kwargs("openrouter/meta-llama/llama-3.3-70b-instruct") == required
+    assert openrouter_completion_kwargs("openrouter/mistralai/mistral-small-3.2-24b-instruct") == required
+    assert openrouter_completion_kwargs("openrouter/x-ai/grok-4.20") == required
+    assert openrouter_completion_kwargs("openrouter/openai/gpt-4o-mini") == required
+    assert openrouter_completion_kwargs("openrouter/anthropic/claude-haiku-5.5") == {}
+    assert openrouter_completion_kwargs("openrouter/deepseek/deepseek-chat") == {}
+    assert openrouter_completion_kwargs("openrouter/qwen/qwen-2.5-72b-instruct") == {}
+    assert openrouter_completion_kwargs("openrouter/qwen/qwen3.8-flash") == {
+        "extra_body": {"reasoning": {"enabled": False}}
+    }
+    assert openrouter_completion_kwargs("openai/gpt-4o-mini") == {}
+    assert openrouter_completion_kwargs("gemini/gemini-2.5-flash") == {}
+    assert openrouter_completion_kwargs("cerebras/gpt-oss-120b") == {}
 
 
 def test_execution_order_randomizes_commitment_and_action() -> None:

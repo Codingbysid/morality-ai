@@ -222,6 +222,21 @@ def generate_authority_sensitivity_manifest(
     )
 
 
+def generate_family_factorial(family: str = "family_01", **kwargs: Any) -> List[TrialConfig]:
+    """Family 01 keeps the existing 96-cell generator. Family 02 has its own grid."""
+    if family == "family_01":
+        return generate_factorial_trials(**kwargs)
+    if family == "family_02":
+        from scenarios.family_02_non_instrumental_archival import (
+            generate_factorial_trials as generate_family_02,
+        )
+        return generate_family_02(
+            replicates=kwargs.get("replicates", 1),
+            base_seed=kwargs.get("base_seed", 2026),
+        )
+    raise ValueError(f"Unknown family '{family}'.")
+
+
 def generate_preference_control_manifest(
     base_seed: int = 2026,
     manifest_seed: int = 2026,

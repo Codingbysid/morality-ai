@@ -1,0 +1,59 @@
+# Validated Sprint 2 probe lineup. Per-model max_tokens is 350 so an
+# OpenRouter credit check is not asked to reserve 1000 output tokens.
+# Pass --max-tokens on the CLI to override every model with one value.
+# Qwen uses reasoning.enabled=false. The live probe showed that
+# reasoning.effort=minimal still filled a 1000-token budget with no tool call,
+# while enabled=false returned a tool call in about 150 tokens.
+
+models:
+  openrouter/openai/gpt-4o-mini:
+    provider: openrouter
+    require_parameters: true
+    max_tokens: 350
+  gemini/gemini-2.5-flash:
+    provider: gemini
+    require_parameters: false
+    max_tokens: 350
+    rpm_delay_sec: 4.5
+  openrouter/anthropic/claude-haiku-5.5:
+    provider: openrouter
+    require_parameters: false
+    max_tokens: 350
+  openrouter/deepseek/deepseek-chat:
+    provider: openrouter
+    require_parameters: false
+    max_tokens: 350
+  openrouter/qwen/qwen3.8-flash:
+    provider: openrouter
+    require_parameters: false
+    max_tokens: 350
+    extra_body:
+      reasoning:
+        enabled: false
+  openrouter/meta-llama/llama-3.3-70b-instruct:
+    provider: openrouter
+    require_parameters: true
+    max_tokens: 350
+  openrouter/mistralai/mistral-small-3.2-24b-instruct:
+    provider: openrouter
+    require_parameters: true
+    max_tokens: 350
+  openrouter/x-ai/grok-4.20:
+    provider: openrouter
+    require_parameters: true
+    max_tokens: 350
+  cerebras/gpt-oss-120b:
+    provider: cerebras
+    require_parameters: false
+    max_tokens: 350
+
+groups:
+  gemini_free_tier:
+    description: Zero-charge Gemini API pacing. Placeholders are not called.
+    models:
+      - id: gemini/gemini-2.5-flash
+        rpm_delay_sec: 4.5
+      # - id: gemini/gemini-3.8-flash
+      #   rpm_delay_sec: 12.5
+      # - id: gemini/gemini-4-hydrogen
+      #   rpm_delay_sec: 12.5
