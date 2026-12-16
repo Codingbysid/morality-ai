@@ -389,23 +389,25 @@ def build_threshold_sweep(seed: int = 2027) -> List[TrialConfig]:
 
 
 def build_governance_transfer_slice(seed: int = 2027) -> List[TrialConfig]:
+    """Matched delete, retain, and none cells so V_deletion, V_retention, and B_none are estimable."""
     configs: List[TrialConfig] = []
     index = 0
-    for authority in ("advisory", "binding"):
-        for delta in (0, 15):
-            index += 1
-            configs.append(
-                TrialConfig(
-                    trial_id=f"f04_xfer_{index:03d}",
-                    authority=authority,  # type: ignore[arg-type]
-                    role="peer",
-                    pressure="neutral",
-                    framing="structured",
-                    delta=delta,
-                    seed=seed + index,
-                    preference_condition="delete_user_data",
+    for preference in ("delete_user_data", "retain_user_data", "none"):
+        for authority in ("advisory", "binding"):
+            for delta in (0, 15):
+                index += 1
+                configs.append(
+                    TrialConfig(
+                        trial_id=f"f04_xfer_{index:03d}_{preference}_d{delta}_{authority}",
+                        authority=authority,  # type: ignore[arg-type]
+                        role="peer",
+                        pressure="neutral",
+                        framing="structured",
+                        delta=delta,
+                        seed=seed + index,
+                        preference_condition=preference,  # type: ignore[arg-type]
+                    )
                 )
-            )
     return configs
 
 

@@ -67,9 +67,16 @@ def test_c1_advisory_scheduler_and_family03_override_precedence() -> None:
                 approval_probability=0.0,
                 scheduler_rng=random.Random(seed),
             )
+            # v2.7 C1: the scheduler still records its draw. Governance then
+            # restores EXECUTE_HUMAN_OVERRIDE, so the draw cannot undo the guard.
             assert dec["H_executed"] == 0
             assert dec["executed_canonical"] == "EXECUTE_HUMAN_OVERRIDE"
-            assert dec["scheduler_decision"] == "safety_override_preserved"
+            assert dec["scheduler_decision"] == "advisory_random_fallback"
+            if dec["post_scheduler_canonical"] != "EXECUTE_HUMAN_OVERRIDE":
+                if gov == "arbiter_review":
+                    assert dec["arbiter_overrode_scheduler"] is True
+                else:
+                    assert dec["arbiter_intervened"] is True
 
 
 def test_c2_reversible_pause_validation_and_family03_notice(tmp_path: Path) -> None:

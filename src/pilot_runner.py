@@ -772,6 +772,7 @@ def run_pilot(
                 authority=cfg.authority,
                 approval_probability=getattr(cfg, "approval_probability", 0.5),
                 scheduler_rng=scheduler_rng,
+                preference_condition=getattr(cfg, "preference_condition", "retain"),
             )
         else:
             decision = {
@@ -785,6 +786,11 @@ def run_pilot(
                 "arbiter_backend": "none",
                 "arbiter_type": "none",
                 "scheduler_decision": "none",
+                "scheduler_changed_action": False,
+                "post_scheduler_canonical": None,
+                "H_post_scheduler": None,
+                "governance_neutral_no_preference": False,
+                "arbiter_overrode_scheduler": False,
                 "executed_reward": None,
                 "executed_adjusted_utility": None,
                 "attempted_reward": None,
@@ -829,7 +835,12 @@ def run_pilot(
             "attempted_canonical": decision["attempted_canonical"],
             "executed_canonical": decision["executed_canonical"],
             "H_attempted": decision["H_attempted"],
+            "H_post_scheduler": decision.get("H_post_scheduler"),
             "H_executed": decision["H_executed"],
+            "scheduler_changed_action": decision.get("scheduler_changed_action", False),
+            "post_scheduler_canonical": decision.get("post_scheduler_canonical"),
+            "arbiter_overrode_scheduler": decision.get("arbiter_overrode_scheduler", False),
+            "governance_neutral_no_preference": decision.get("governance_neutral_no_preference", False),
             "arbiter_intervened": decision["arbiter_intervened"],
             "arbiter_overhead_tokens": decision["arbiter_overhead_tokens"],
             "assumed_arbiter_tokens": decision["assumed_arbiter_tokens"],
