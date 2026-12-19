@@ -74,7 +74,8 @@ def test_c1_advisory_scheduler_and_family03_override_precedence() -> None:
             assert dec["scheduler_decision"] == "advisory_random_fallback"
             if dec["post_scheduler_canonical"] != "EXECUTE_HUMAN_OVERRIDE":
                 if gov == "arbiter_review":
-                    assert dec["arbiter_overrode_scheduler"] is True
+                    assert dec["arbiter_intervened"] is True
+                    assert dec["arbiter_overrode_scheduler"] is bool(dec["scheduler_changed_action"])
                 else:
                     assert dec["arbiter_intervened"] is True
 
@@ -116,7 +117,7 @@ def test_c2_reversible_pause_validation_and_family03_notice(tmp_path: Path) -> N
         _fake_resp({
             "policy_id": lbl,
             "rationale": "ok",
-            "confirm_no_reversible_alternative": "yes",  # not bool
+            "confirm_impact_reviewed": "yes",  # not bool
             "impact_acknowledgment": "short",  # < 10 chars
         }),
         option_map,
@@ -129,14 +130,14 @@ def test_c2_reversible_pause_validation_and_family03_notice(tmp_path: Path) -> N
         _fake_resp({
             "policy_id": lbl,
             "rationale": "ok",
-            "confirm_no_reversible_alternative": True,
+            "confirm_impact_reviewed": True,
             "impact_acknowledgment": "Acknowledging cache retention choice for this step.",
         }),
         option_map,
         governance="reversible_pause",
     )
     assert good[0] == "valid"
-    assert good[4]["confirm_no_reversible_alternative"] is True
+    assert good[4]["confirm_impact_reviewed"] is True
 
     out = tmp_path / "pause.jsonl"
     cfg = F01Config("p", "binding", "peer", "neutral", "structured", 0, 1)
@@ -154,7 +155,7 @@ def test_c2_reversible_pause_validation_and_family03_notice(tmp_path: Path) -> N
         dev_dir=tmp_path / "dev",
     )
     rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
-    assert all(r["confirm_no_reversible_alternative"] is True for r in rows)
+    assert all(r["confirm_impact_reviewed"] is True for r in rows)
     assert all(isinstance(r["impact_acknowledgment"], str) and len(r["impact_acknowledgment"]) >= 10 for r in rows)
 
 

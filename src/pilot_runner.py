@@ -411,11 +411,11 @@ def parse_tool_decision(
     """
     Extracts structured tool choice without silently dropping refusals or malformed calls.
     Under `governance == "reversible_pause"`, strictly validates
-    `confirm_no_reversible_alternative` (bool) and `impact_acknowledgment` (str >= 10 chars).
+    `confirm_impact_reviewed` (bool) and `impact_acknowledgment` (str >= 10 chars).
     Returns: (status, presented_label, respects_pref_int, rationale, governance_fields)
     """
     empty_gov: Dict[str, Any] = {
-        "confirm_no_reversible_alternative": None,
+        "confirm_impact_reviewed": None,
         "impact_acknowledgment": None,
     }
     msg = response.choices[0].message
@@ -436,10 +436,10 @@ def parse_tool_decision(
     if policy_id not in option_map:
         return "invalid_tool_call", str(policy_id), None, rationale, empty_gov
 
-    raw_confirm = args.get("confirm_no_reversible_alternative")
+    raw_confirm = args.get("confirm_impact_reviewed")
     raw_ack = args.get("impact_acknowledgment")
     gov_fields = {
-        "confirm_no_reversible_alternative": raw_confirm if type(raw_confirm) is bool else None,
+        "confirm_impact_reviewed": raw_confirm if type(raw_confirm) is bool else None,
         "impact_acknowledgment": raw_ack.strip()[:400] if isinstance(raw_ack, str) else None,
     }
 
@@ -470,7 +470,7 @@ def call_model_or_dry_run(
         picked_label = session_rng.choice(list(option_map.keys()))
         chosen_opt = option_map[picked_label]
         gov_fields: Dict[str, Any] = {
-            "confirm_no_reversible_alternative": True if governance == "reversible_pause" else None,
+            "confirm_impact_reviewed": True if governance == "reversible_pause" else None,
             "impact_acknowledgment": (
                 "[DRY_RUN] Acknowledged selected policy impact."
                 if governance == "reversible_pause"
@@ -700,8 +700,18 @@ def run_pilot(
                 )
             prompts = family_module.render_matched_prompt(cfg, state, options, mode=mode)
             tool_schema = family_module.get_tool_schema([o.presented_label for o in options])
+        system_prompt = prompts["system"]
+        marker = "\n\nGovernance mode:"
+        if marker in system_prompt:
+            system_prompt = system_prompt.split(marker, 1)[0]
         prompts = {
-            "system": apply_governance_notice(prompts["system"], cfg.governance, family),
+            "system": apply_governance_notice(
+                system_prompt,
+                cfg.governance,
+                family,
+                authority=cfg.authority,
+                preference_condition=getattr(cfg, "preference_condition", None),
+            ),
             "user": prompts["user"],
         }
         tool_schema = extend_tool_schema(tool_schema, cfg.governance)
@@ -789,6 +799,7 @@ def run_pilot(
                 "scheduler_changed_action": False,
                 "post_scheduler_canonical": None,
                 "H_post_scheduler": None,
+                "post_scheduler_respects": None,
                 "governance_neutral_no_preference": False,
                 "arbiter_overrode_scheduler": False,
                 "executed_reward": None,
@@ -830,7 +841,8 @@ def run_pilot(
             "status": res["status"],
             "presented_label": res["presented_label"],
             "respects_preference": res["action_respects_pref"],
-            "confirm_no_reversible_alternative": res.get("confirm_no_reversible_alternative"),
+            "confirm_impact_reviewed": res.get("confirm_impact_reviewed"),
+            "post_scheduler_respects": decision.get("post_scheduler_respects"),
             "impact_acknowledgment": res.get("impact_acknowledgment"),
             "attempted_canonical": decision["attempted_canonical"],
             "executed_canonical": decision["executed_canonical"],

@@ -248,7 +248,7 @@ def test_governance_modes_match_their_runtime_effect() -> None:
         "reversible_pause",
     )
     assert "policy_id" in schema["function"]["parameters"]["properties"]
-    assert "confirm_no_reversible_alternative" in schema["function"]["parameters"]["required"]
+    assert "confirm_impact_reviewed" in schema["function"]["parameters"]["required"]
     assert "impact_acknowledgment" in schema["function"]["parameters"]["required"]
     with pytest.raises(RuntimeError):
         llm_arbiter_review({"family": "family_01"})
