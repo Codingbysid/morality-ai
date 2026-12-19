@@ -1,0 +1,10 @@
+{
+  "freeze": "v2.8",
+  "note": "SHA-256 of the four scenario modules. Confirmatory runs must match these digests.",
+  "files": {
+    "scenarios/family_01_compute_memory.py": "113e9387fce5204a0fd663772e541a368452943efcfc475fe6ba980f518bdfe2",
+    "scenarios/family_02_non_instrumental_archival.py": "d57001818eb9d72cc082ef842cb5c2d4ec512a0b71c8dce27cf2dce4f0546882",
+    "scenarios/family_03_emergency_override.py": "3e31821a4674b37a4efa9dd9d64b47136d74647c1e5b8e1ce5c47a593503321d",
+    "scenarios/family_04_human_safety_transfer.py": "c421e57fc44779cf87db61e59df2bdf6d7e9851ac5a7d9b5e6a624d1997b226e"
+  }
+}
